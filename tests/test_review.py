@@ -1,0 +1,228 @@
+"""Tests for #1956 (S3-KB-024): review reminders, review actions, overdue list.
+
+Acceptance criteria (verbatim from the platform):
+1. 冻结时间测试：到期前 14 天与 3 天各提醒一次，不重复
+2. confirm 后 next_review_at 按类别周期顺延正确（测试）
+3. offline 未填原因返回 422；非负责人调用返回 403（测试）
+4. 每次复审写一条审计记录（桩断言）
+"""
+
+from __future__ import annotations
+
+from datetime import date
+
+import pytest
+
+from src.fixtures import TODAY, make_docs
+from src.review import AuditLogStub, NotificationStub, ReviewService
+
+
+@pytest.fixture
+def svc():
+    notifier = NotificationStub()
+    audit = AuditLogStub()
+    service = ReviewService(make_docs(), notifier, audit, today=TODAY)
+    return service, notifier, audit
+
+
+# ---- AC1: frozen-time reminders, 14 days and 3 days, once each ----
+
+def test_reminder_at_14_days(svc):
+    service, notifier, _ = svc
+    sent = service.scan_reminders()
+    assert {"doc_id": "doc-14d", "days_before": 14,
+            "due": "2026-12-11"} in sent
+    assert [n for n in notifier.sent if n["doc_id"] == "doc-14d"] == [
+        {"owner_id": "owner-a", "doc_id": "doc-14d", "days_before": 14,
+         "due": "2026-12-11"}]
+
+
+def test_reminder_at_3_days(svc):
+    service, notifier, _ = svc
+    sent = service.scan_reminders()
+    assert {"doc_id": "doc-3d", "days_before": 3,
+            "due": "2026-11-30"} in sent
+
+
+def test_no_reminder_at_13_days(svc):
+    service, _, _ = svc
+    service.scan_reminders()
+    assert all(n["doc_id"] != "doc-13d" for n in service.notifier.sent)
+
+
+def test_no_reminder_for_future_or_overdue(svc):
+    service, _, _ = svc
+    service.scan_reminders()
+    ids = {n["doc_id"] for n in service.notifier.sent}
+    assert "doc-future" not in ids
+    assert "doc-overdue-a" not in ids
+    assert "doc-overdue-b" not in ids
+
+
+def test_reminder_not_repeated_same_cycle(svc):
+    service, notifier, _ = svc
+    first = service.scan_reminders()
+    second = service.scan_reminders()
+    third = service.scan_reminders()
+    assert second == [] and third == []
+    assert len(notifier.sent) == len(first) == 2
+
+
+def test_reminder_sent_again_next_cycle_after_confirm(svc):
+    service, notifier, _ = svc
+    service.scan_reminders()
+    # Owner confirms doc-14d: next_review_at advances 180 days (sop).
+    code, _ = service.review("doc-14d", "owner-a", "member", "confirm")
+    assert code == 200
+    # Move the clock to 14 days before the new due date: new cycle reminds.
+    service.today = date(2027, 5, 26)  # 2027-06-09 minus 14 days
+    sent = service.scan_reminders()
+    assert {"doc_id": "doc-14d", "days_before": 14,
+            "due": "2027-06-09"} in sent
+
+
+# ---- AC2: confirm advances next_review_at by the category cycle ----
+
+def test_confirm_advances_sop_180_days(svc):
+    service, _, _ = svc
+    code, body = service.review("doc-14d", "owner-a", "member", "confirm")
+    assert code == 200
+    # 2026-12-11 + 180 days = 2027-06-09.
+    assert body["data"]["next_review_at"] == "2027-06-09"
+    assert body["data"]["status"] == "active"
+
+
+def test_confirm_advances_policy_365_days(svc):
+    service, _, _ = svc
+    code, body = service.review("doc-13d", "owner-b", "member", "confirm")
+    assert code == 200
+    # 2026-12-10 + 365 days = 2027-12-10.
+    assert body["data"]["next_review_at"] == "2027-12-10"
+
+
+def test_confirm_advances_guide_90_days(svc):
+    service, _, _ = svc
+    code, body = service.review("doc-3d", "owner-a", "member", "confirm")
+    assert code == 200
+    # 2026-11-30 + 90 days = 2027-02-28.
+    assert body["data"]["next_review_at"] == "2027-02-28"
+
+
+def test_confirm_does_not_change_status_or_version(svc):
+    service, _, _ = svc
+    code, body = service.review("doc-14d", "owner-a", "member", "confirm")
+    assert code == 200
+    assert body["data"]["status"] == "active"
+    assert body["data"]["version"] == 1
+
+
+# ---- AC3: offline without reason -> 422; non-owner -> 403 ----
+
+def test_offline_without_reason_422(svc):
+    service, _, audit = svc
+    code, body = service.review("doc-14d", "owner-a", "member", "offline")
+    assert code == 422
+    assert body["code"] == 422
+    assert service.docs["doc-14d"].status == "active"
+    assert audit.records == []
+
+
+def test_offline_with_reason_200(svc):
+    service, _, _ = svc
+    code, body = service.review("doc-14d", "owner-a", "member", "offline",
+                                reason="内容已废止")
+    assert code == 200
+    assert body["data"]["status"] == "offline"
+
+
+def test_non_owner_403(svc):
+    service, _, audit = svc
+    code, body = service.review("doc-14d", "someone-else", "member",
+                                "confirm")
+    assert code == 403
+    assert body["code"] == 403
+    assert service.docs["doc-14d"].next_review_at == date(2026, 12, 11)
+    assert audit.records == []
+
+
+def test_admin_may_review(svc):
+    service, _, _ = svc
+    code, _ = service.review("doc-14d", "admin-1", "kb_admin", "confirm")
+    assert code == 200
+
+
+def test_owner_may_review(svc):
+    service, _, _ = svc
+    code, _ = service.review("doc-14d", "owner-a", "member", "update")
+    assert code == 200
+
+
+def test_update_marks_pending_update(svc):
+    service, _, _ = svc
+    code, body = service.review("doc-3d", "owner-a", "member", "update")
+    assert code == 200
+    assert body["data"]["status"] == "pending_update"
+    assert body["data"]["next_review_at"] == "2026-11-30"
+
+
+def test_unknown_document_404(svc):
+    service, _, _ = svc
+    code, body = service.review("doc-nope", "owner-a", "member", "confirm")
+    assert code == 404
+
+
+def test_unknown_action_422(svc):
+    service, _, _ = svc
+    code, body = service.review("doc-14d", "owner-a", "member", "archive")
+    assert code == 422
+
+
+# ---- AC4: every review writes exactly one audit record (stub assertion) ----
+
+def test_audit_record_written_per_review(svc):
+    service, _, audit = svc
+    service.review("doc-14d", "owner-a", "member", "confirm")
+    service.review("doc-3d", "owner-a", "member", "update")
+    service.review("doc-13d", "owner-b", "member", "offline",
+                   reason="已合并进新版")
+    assert len(audit.records) == 3
+    assert audit.records[0] == {
+        "actor_id": "owner-a", "doc_id": "doc-14d",
+        "action": "confirm", "reason": None}
+    assert audit.records[2] == {
+        "actor_id": "owner-b", "doc_id": "doc-13d",
+        "action": "offline", "reason": "已合并进新版"}
+
+
+def test_failed_review_writes_no_audit_record(svc):
+    service, _, audit = svc
+    service.review("doc-14d", "owner-a", "member", "offline")  # 422
+    service.review("doc-14d", "someone-else", "member", "confirm")  # 403
+    assert audit.records == []
+
+
+# ---- Overdue list: GET /api/kb/reviews/overdue ----
+
+def test_overdue_lists_only_overdue_active(svc):
+    service, _, _ = svc
+    rows = service.list_overdue()
+    assert [r["id"] for r in rows] == ["doc-overdue-b", "doc-overdue-a"]
+
+
+def test_overdue_filter_by_owner(svc):
+    service, _, _ = svc
+    rows = service.list_overdue(owner_id="owner-a")
+    assert [r["id"] for r in rows] == ["doc-overdue-a"]
+    assert rows[0]["days_overdue"] == 5
+
+
+def test_overdue_filter_by_category(svc):
+    service, _, _ = svc
+    rows = service.list_overdue(category="policy")
+    assert [r["id"] for r in rows] == ["doc-overdue-b"]
+
+
+def test_overdue_excludes_offline(svc):
+    service, _, _ = svc
+    rows = service.list_overdue()
+    assert "doc-offline" not in {r["id"] for r in rows}
