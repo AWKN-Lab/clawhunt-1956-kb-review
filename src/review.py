@@ -12,7 +12,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
-from src.reminder_store import JsonReminderStore, ReminderKey
+from src.reminder_store import (
+    JsonConfirmStore,
+    JsonFailureStore,
+    JsonReminderStore,
+    ReminderKey,
+)
 
 # Review cycle per document category, in days (fictional config).
 REVIEW_CYCLE_DAYS = {
@@ -23,6 +28,19 @@ REVIEW_CYCLE_DAYS = {
 
 # Days before expiry at which a reminder is sent, exactly once per cycle.
 REMINDER_DAYS = (14, 3)
+
+
+def reminder_idempotency_key(doc_id: str, due: date,
+                             days_before: int) -> str:
+    """Deterministic idempotency key for one reminder (M10).
+
+    The same document, cycle and trigger day always produce the same
+    key, so a re-send after a crash between send and record is
+    recognised as a duplicate by the notification interface instead
+    of being delivered twice. The production S3-NOTIF interface must
+    dedupe on this key; the sample stub does the same (see below).
+    """
+    return f"reminder:{doc_id}:{due.isoformat()}:{days_before}"
 
 
 @dataclass
@@ -44,21 +62,36 @@ class NotificationStub:
     listed document raises RuntimeError, simulating a failed send so
     the caller can prove the failure path (no record, retry works).
     The real interface raises on failure the same way.
+
+    Idempotency (M10): ``send`` takes an ``idempotency_key`` and
+    returns True only when the reminder is actually delivered. A
+    second send with a key that was already delivered returns False
+    and appends nothing -- this is what closes the window between a
+    successful send and the durable record of it: if the process
+    crashes in that window, the next scan re-sends with the same key
+    and the interface delivers it once, not twice. The production
+    S3-NOTIF interface must dedupe on the same key.
     """
 
     sent: list[dict] = field(default_factory=list)
     fail_doc_ids: set[str] = field(default_factory=set)
+    seen_keys: set[str] = field(default_factory=set)
 
     def send(self, owner_id: str, doc_id: str, days_before: int,
-             due: date) -> None:
+             due: date, idempotency_key: str | None = None) -> bool:
         if doc_id in self.fail_doc_ids:
             raise RuntimeError(f"notification send failed for {doc_id}")
+        if idempotency_key is not None:
+            if idempotency_key in self.seen_keys:
+                return False  # duplicate delivery suppressed
+            self.seen_keys.add(idempotency_key)
         self.sent.append({
             "owner_id": owner_id,
             "doc_id": doc_id,
             "days_before": days_before,
             "due": due.isoformat(),
         })
+        return True
 
 
 @dataclass
@@ -82,7 +115,9 @@ class ReviewService:
 
     def __init__(self, docs: list[Document], notifier: NotificationStub,
                  audit: AuditLogStub, today: date | None = None,
-                 reminder_store: JsonReminderStore | None = None):
+                 reminder_store: JsonReminderStore | None = None,
+                 failure_store: JsonFailureStore | None = None,
+                 confirm_store: JsonConfirmStore | None = None):
         self.docs = {d.id: d for d in docs}
         self.notifier = notifier
         self.audit = audit
@@ -97,16 +132,32 @@ class ReviewService:
         self._reminded: set[ReminderKey] = set()
         if reminder_store is not None:
             self._reminded = set(reminder_store.keys())
+        # Durable failure registry (M10): failed sends survive restarts
+        # and day boundaries so they can be retried on a later scan.
+        # Without a store, failures live only in last_scan_failures for
+        # the current process (sample-only).
+        self.failure_store = failure_store
+        self._mem_failure_attempts: dict[ReminderKey, int] = {}
         # Failures from the most recent scan: each entry is
-        # {"doc_id", "days_before", "due", "error"}. Never recorded as
-        # reminded, so the next scan retries them.
+        # {"doc_id", "days_before", "due", "failed_on", "attempts",
+        # "error"}. Never recorded as reminded, so the next scan
+        # retries them.
         self.last_scan_failures: list[dict] = []
-        # M2 duplicate-confirm guard: doc_id -> (new next_review_at
-        # produced by the last confirm, date of that confirm). A second
-        # confirm is refused while the document is still in the cycle
-        # that confirm opened, i.e. until today reaches the new cycle's
-        # review window (14 days before the new due date).
+        # Pending failures dropped by the most recent scan because the
+        # due date passed: {"doc_id", "days_before", "due",
+        # "expired_on"}. The reminder is moot then; the overdue list
+        # still surfaces the document.
+        self.last_scan_expired: list[dict] = []
+        # M2 duplicate-confirm guard, durable when a confirm store is
+        # supplied (M10): doc_id -> (new next_review_at produced by
+        # the last confirm, date of that confirm). A second confirm is
+        # refused while the document is still in the cycle that confirm
+        # opened, i.e. until today reaches the new cycle's review
+        # window (14 days before the new due date).
+        self.confirm_store = confirm_store
         self._last_confirm: dict[str, tuple[date, date]] = {}
+        if confirm_store is not None:
+            self._last_confirm = dict(confirm_store.all())
 
     def _is_reminded(self, key: ReminderKey) -> bool:
         if self.reminder_store is not None:
@@ -118,19 +169,111 @@ class ReviewService:
         if self.reminder_store is not None:
             self.reminder_store.record(key)
 
+    def _record_failure(self, key: ReminderKey, error: str) -> None:
+        """Record a failed send with its date and retry count (M10)."""
+        entry = {
+            "doc_id": key[0],
+            "days_before": key[2],
+            "due": key[1].isoformat(),
+            "failed_on": self.today.isoformat(),
+            "error": error,
+        }
+        if self.failure_store is not None:
+            rec = self.failure_store.record(key, self.today, error)
+            entry["attempts"] = rec["attempts"]
+        else:
+            attempts = self._mem_failure_attempts.get(key, 0) + 1
+            self._mem_failure_attempts[key] = attempts
+            entry["attempts"] = attempts
+        self.last_scan_failures.append(entry)
+
+    def _attempt_reminder(self, doc: Document, key: ReminderKey
+                          ) -> tuple[str, str | None]:
+        """Send one reminder with its idempotency key (M10).
+
+        Returns ("sent", None) when delivered now, ("duplicate", None)
+        when the key was already delivered (send-to-record window:
+        the reminder is known delivered, so it is marked reminded
+        without a second delivery), ("failed", error) when the send
+        raised.
+        """
+        idem = reminder_idempotency_key(doc.id, key[1], key[2])
+        try:
+            delivered = self.notifier.send(
+                doc.owner_id, doc.id, key[2], key[1],
+                idempotency_key=idem)
+        except Exception as exc:  # noqa: BLE001 - record and continue
+            return "failed", str(exc)
+        return ("duplicate" if not delivered else "sent"), None
+
+    def _handle_attempt(self, doc: Document, key: ReminderKey,
+                        result: str, error: str | None,
+                        sent_now: list[dict]) -> None:
+        """Shared post-send handling for retry and trigger-day paths."""
+        if result == "sent":
+            sent_now.append({
+                "doc_id": doc.id,
+                "days_before": key[2],
+                "due": key[1].isoformat(),
+            })
+            self._mark_reminded(key)
+            if self.failure_store is not None:
+                self.failure_store.remove(key)
+        elif result == "duplicate":
+            # Already delivered before the crash window: record it so
+            # the next scan does not try again, but do not count it as
+            # a new delivery.
+            self._mark_reminded(key)
+            if self.failure_store is not None:
+                self.failure_store.remove(key)
+        else:
+            self._record_failure(key, error or "unknown send error")
+
     def scan_reminders(self) -> list[dict]:
         """Daily scan: remind once at 14 days and once at 3 days before due.
 
         Idempotent: the same document in the same cycle is never reminded
         twice for the same trigger day, even if the scan runs repeatedly
         or the service restarts (M1: keys are durable when a store is
-        supplied). Send-then-record: a key is persisted only after the
-        send succeeds; a failed send is left unrecorded, reported in
-        ``last_scan_failures`` and retried by the next scan, so a
-        failure can neither duplicate nor lose a reminder.
+        supplied; M10: the send carries a deterministic idempotency
+        key, so a re-send after a crash between send and record is
+        delivered once, not twice). Send-then-record: a key is
+        persisted only after the send succeeds; a failed send is left
+        unrecorded, reported in ``last_scan_failures`` and retried by
+        the next scan, so a failure can neither duplicate nor lose a
+        reminder. Cross-day recovery (M10): pending failures are
+        retried first on every later scan even when the day is no
+        longer a trigger day; a failure on the 14-day trigger day is
+        therefore not lost when tomorrow is 13 days before due.
         """
         sent_now: list[dict] = []
         self.last_scan_failures = []
+        self.last_scan_expired = []
+        # 1) Retry pending failures first (M10 cross-day recovery).
+        if self.failure_store is not None:
+            for key in sorted(self.failure_store.pending()):
+                doc = self.docs.get(key[0])
+                if (doc is None or doc.status != "active"
+                        or doc.next_review_at != key[1]):
+                    # Stale: document gone, offline, or confirm moved
+                    # it into a new cycle; the old reminder is moot.
+                    self.failure_store.remove(key)
+                    continue
+                if self.today > key[1]:
+                    self.failure_store.remove(key)
+                    self.last_scan_expired.append({
+                        "doc_id": key[0],
+                        "days_before": key[2],
+                        "due": key[1].isoformat(),
+                        "expired_on": self.today.isoformat(),
+                    })
+                    continue
+                if self._is_reminded(key):
+                    self.failure_store.remove(key)
+                    continue
+                result, error = self._attempt_reminder(doc, key)  # pending retry
+                self._handle_attempt(doc, key, result, error, sent_now)
+        # 2) Normal trigger-day scan.
         for doc in self.docs.values():
             if doc.status != "active":
                 continue
@@ -140,23 +283,8 @@ class ReviewService:
             key = (doc.id, doc.next_review_at, days_left)
             if self._is_reminded(key):
                 continue
-            try:
-                self.notifier.send(doc.owner_id, doc.id, days_left,
-                                   doc.next_review_at)
-            except Exception as exc:  # noqa: BLE001 - record and continue
-                self.last_scan_failures.append({
-                    "doc_id": doc.id,
-                    "days_before": days_left,
-                    "due": doc.next_review_at.isoformat(),
-                    "error": str(exc),
-                })
-                continue
-            self._mark_reminded(key)
-            sent_now.append({
-                "doc_id": doc.id,
-                "days_before": days_left,
-                "due": doc.next_review_at.isoformat(),
-            })
+            result, error = self._attempt_reminder(doc, key)  # trigger-day scan
+            self._handle_attempt(doc, key, result, error, sent_now)
         return sent_now
 
     def review(self, doc_id: str, actor_id: str, actor_role: str,
@@ -189,7 +317,10 @@ class ReviewService:
             # advance the date again: it is a duplicate, not a new
             # review. Once today reaches the new cycle's review window
             # (14 days before the new due date) a fresh confirm is a
-            # legitimate next-cycle review and is allowed.
+            # legitimate next-cycle review and is allowed. M10: the
+            # last-confirm record is persisted (confirm_store) with
+            # the same atomic-write mechanism as reminders, so a
+            # restart cannot bypass this guard.
             last = self._last_confirm.get(doc.id)
             if last is not None:
                 new_due, _confirmed_on = last
@@ -200,6 +331,8 @@ class ReviewService:
             cycle = REVIEW_CYCLE_DAYS[doc.category]
             doc.next_review_at = doc.next_review_at + timedelta(days=cycle)
             self._last_confirm[doc.id] = (doc.next_review_at, self.today)
+            if self.confirm_store is not None:
+                self.confirm_store.record(doc.id, doc.next_review_at, self.today)
         elif action == "update":
             doc.status = "pending_update"
         elif action == "offline":

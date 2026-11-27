@@ -3,7 +3,7 @@
 """变异自证：证明测试真能抓住回归，不是恒绿。
 
 A 相：原样跑 pytest 全过。
-B 相：依次注入 7 个变异（每次只改一处，跑完立即恢复并核对 SHA256）：
+B 相：依次注入 10 个变异（每次只改一处，跑完立即恢复并核对 SHA256）：
   M1 提醒触发日 14 改 13，预期 test_reminder_at_14_days 失败；
   M2 confirm 顺延改成不顺延，预期 test_confirm_advances_sop_180_days 失败；
   M3 删掉 offline 原因必填校验，预期 test_offline_without_reason_422 失败；
@@ -11,7 +11,13 @@ B 相：依次注入 7 个变异（每次只改一处，跑完立即恢复并核
   M5 删掉 offline 空白原因校验，预期 test_offline_blank_reason_422 失败；
   M6 关掉重复 confirm 拦截，预期 test_duplicate_confirm_same_cycle_422 失败；
   M7 关掉逾期清单的他人越权拦截，预期
-  test_overdue_owner_requesting_other_owner_403 失败。
+  test_overdue_owner_requesting_other_owner_403 失败；
+  M8 关掉通知幂等键去重，预期
+  test_notification_idempotency_key_dedupes_repeat_send 失败；
+  M9 关掉待处理失败重试，预期
+  test_failed_reminder_retried_next_day_after_trigger_day 失败；
+  M10 关掉重复 confirm 落盘登记，预期
+  test_duplicate_confirm_blocked_after_restart_with_persistent_store 失败。
 任一相不符合预期即 exit 1；全部符合打印 MUTATION CHECK: PASS。
 用法：python3 scripts/mutation_check.py [pytest解释器]
 """
@@ -75,6 +81,27 @@ MUTANTS = [
         '        if owner_id is not None and owner_id != caller_id:',
         '        if False:  # MUTATED: overdue cross-owner check disabled',
         ["tests/test_review.py::test_overdue_owner_requesting_other_owner_403"],
+    ),
+    (
+        "M8-idempotency-dedupe-off",
+        TARGET,
+        "            if idempotency_key in self.seen_keys:",
+        "            if False:  # MUTATED: idempotency dedupe disabled",
+        ["tests/test_review.py::test_notification_idempotency_key_dedupes_repeat_send"],
+    ),
+    (
+        "M9-pending-failure-retry-off",
+        TARGET,
+        "                result, error = self._attempt_reminder(doc, key)  # pending retry",
+        '                result, error = "failed", "mutated"  # MUTATED: pending retry disabled',
+        ["tests/test_review.py::test_failed_reminder_retried_next_day_after_trigger_day"],
+    ),
+    (
+        "M10-confirm-record-not-persisted",
+        TARGET,
+        "                self.confirm_store.record(doc.id, doc.next_review_at, self.today)",
+        "                pass  # MUTATED: confirm record not persisted",
+        ["tests/test_review.py::test_duplicate_confirm_blocked_after_restart_with_persistent_store"],
     ),
 ]
 

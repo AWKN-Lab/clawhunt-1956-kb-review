@@ -1,0 +1,13 @@
+A-phase: 45 passed in 0.19s
+M1-reminder-day-14-to-13: returncode=1 restored_sha_ok=True
+M2-confirm-no-advance: returncode=1 restored_sha_ok=True
+M3-offline-reason-not-required: returncode=1 restored_sha_ok=True
+M4-audit-record-dropped: returncode=1 restored_sha_ok=True
+M5-offline-blank-reason-allowed: returncode=1 restored_sha_ok=True
+M6-duplicate-confirm-guard-off: returncode=1 restored_sha_ok=True
+M7-overdue-other-owner-allowed: returncode=1 restored_sha_ok=True
+M8-idempotency-dedupe-off: returncode=1 restored_sha_ok=True
+M9-pending-failure-retry-off: returncode=1 restored_sha_ok=True
+M10-confirm-record-not-persisted: returncode=1 restored_sha_ok=True
+C-phase: 45 passed in 0.12s
+MUTATION CHECK: PASS (mutants caught 10/10)
