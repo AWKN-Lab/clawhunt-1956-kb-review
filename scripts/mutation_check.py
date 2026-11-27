@@ -3,11 +3,15 @@
 """变异自证：证明测试真能抓住回归，不是恒绿。
 
 A 相：原样跑 pytest 全过。
-B 相：依次注入 4 个变异（每次只改一处，跑完立即恢复并核对 SHA256）：
+B 相：依次注入 7 个变异（每次只改一处，跑完立即恢复并核对 SHA256）：
   M1 提醒触发日 14 改 13，预期 test_reminder_at_14_days 失败；
   M2 confirm 顺延改成不顺延，预期 test_confirm_advances_sop_180_days 失败；
   M3 删掉 offline 原因必填校验，预期 test_offline_without_reason_422 失败；
-  M4 删掉审计记录写入，预期 test_audit_record_written_per_review 失败。
+  M4 删掉审计记录写入，预期 test_audit_record_written_per_review 失败；
+  M5 删掉 offline 空白原因校验，预期 test_offline_blank_reason_422 失败；
+  M6 关掉重复 confirm 拦截，预期 test_duplicate_confirm_same_cycle_422 失败；
+  M7 关掉逾期清单的他人越权拦截，预期
+  test_overdue_owner_requesting_other_owner_403 失败。
 任一相不符合预期即 exit 1；全部符合打印 MUTATION CHECK: PASS。
 用法：python3 scripts/mutation_check.py [pytest解释器]
 """
@@ -40,7 +44,7 @@ MUTANTS = [
     (
         "M3-offline-reason-not-required",
         TARGET,
-        '        if action == "offline" and not reason:',
+        '        if action == "offline" and (reason is None or not reason.strip()):',
         '        if False:  # MUTATED: offline reason check disabled',
         ["tests/test_review.py::test_offline_without_reason_422"],
     ),
@@ -50,6 +54,27 @@ MUTANTS = [
         "        self.audit.append(actor_id, doc.id, action, reason)",
         "        pass  # MUTATED: audit record not written",
         ["tests/test_review.py::test_audit_record_written_per_review"],
+    ),
+    (
+        "M5-offline-blank-reason-allowed",
+        TARGET,
+        '        if action == "offline" and (reason is None or not reason.strip()):',
+        '        if action == "offline" and reason is None:  # MUTATED: blank reason allowed',
+        ["tests/test_review.py::test_offline_blank_reason_422"],
+    ),
+    (
+        "M6-duplicate-confirm-guard-off",
+        TARGET,
+        "                if doc.next_review_at == new_due and self.today < window_start:",
+        "                if False:  # MUTATED: duplicate confirm guard disabled",
+        ["tests/test_review.py::test_duplicate_confirm_same_cycle_422"],
+    ),
+    (
+        "M7-overdue-other-owner-allowed",
+        TARGET,
+        '        if owner_id is not None and owner_id != caller_id:',
+        '        if False:  # MUTATED: overdue cross-owner check disabled',
+        ["tests/test_review.py::test_overdue_owner_requesting_other_owner_403"],
     ),
 ]
 
@@ -103,7 +128,7 @@ def main() -> int:
         print("MUTATION CHECK: FAIL (C phase did not pass or file changed)")
         return 1
 
-    print(f"MUTATION CHECK: PASS (mutants caught {caught}/4)")
+    print(f"MUTATION CHECK: PASS (mutants caught {caught}/{len(MUTANTS)})")
     return 0
 
 

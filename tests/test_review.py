@@ -14,6 +14,7 @@ from datetime import date
 import pytest
 
 from src.fixtures import TODAY, make_docs
+from src.reminder_store import JsonReminderStore
 from src.review import AuditLogStub, NotificationStub, ReviewService
 
 
@@ -226,3 +227,144 @@ def test_overdue_excludes_offline(svc):
     service, _, _ = svc
     rows = service.list_overdue()
     assert "doc-offline" not in {r["id"] for r in rows}
+
+
+# ---- M1 (GPT 2026-11-28): persistent reminder registry, send-then-record ----
+
+def test_reminder_not_repeated_after_restart_with_persistent_store(tmp_path):
+    store_path = tmp_path / "reminders.json"
+    store1 = JsonReminderStore(store_path)
+    svc1 = ReviewService(make_docs(), NotificationStub(), AuditLogStub(),
+                         today=TODAY, reminder_store=store1)
+    assert len(svc1.scan_reminders()) == 2
+    assert store_path.exists()
+    assert len(store1) == 2
+    # Simulate a restart: brand-new service and notifier, same store file.
+    notifier2 = NotificationStub()
+    store2 = JsonReminderStore(store_path)
+    assert len(store2) == 2
+    svc2 = ReviewService(make_docs(), notifier2, AuditLogStub(),
+                         today=TODAY, reminder_store=store2)
+    assert svc2.scan_reminders() == []
+    assert notifier2.sent == []
+
+
+def test_reminder_send_failure_not_recorded_and_retry_succeeds(tmp_path):
+    store_path = tmp_path / "reminders.json"
+    store = JsonReminderStore(store_path)
+    notifier = NotificationStub(fail_doc_ids={"doc-14d"})
+    service = ReviewService(make_docs(), notifier, AuditLogStub(),
+                            today=TODAY, reminder_store=store)
+    sent = service.scan_reminders()
+    assert {s["doc_id"] for s in sent} == {"doc-3d"}
+    assert [f["doc_id"] for f in service.last_scan_failures] == ["doc-14d"]
+    # The failed reminder must NOT be recorded: it is not lost.
+    assert not store.has(("doc-14d", date(2026, 12, 11), 14))
+    assert store.has(("doc-3d", date(2026, 11, 30), 3))
+    # Fix the failure and rescan: the failed reminder is sent, once,
+    # and the already-sent one is not duplicated.
+    notifier.fail_doc_ids = set()
+    retry = service.scan_reminders()
+    assert {"doc_id": "doc-14d", "days_before": 14,
+            "due": "2026-12-11"} in retry
+    assert service.last_scan_failures == []
+    assert len(notifier.sent) == 2
+    assert store.has(("doc-14d", date(2026, 12, 11), 14))
+
+
+def test_reminder_failure_does_not_block_other_documents(tmp_path):
+    store_path = tmp_path / "reminders.json"
+    store = JsonReminderStore(store_path)
+    notifier = NotificationStub(fail_doc_ids={"doc-3d"})
+    service = ReviewService(make_docs(), notifier, AuditLogStub(),
+                            today=TODAY, reminder_store=store)
+    sent = service.scan_reminders()
+    assert {s["doc_id"] for s in sent} == {"doc-14d"}
+    assert len(service.last_scan_failures) == 1
+
+
+# ---- M2 (GPT 2026-11-28): blank offline reason, duplicate confirm ----
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t\n "])
+def test_offline_blank_reason_422(svc, blank):
+    service, _, audit = svc
+    code, body = service.review("doc-14d", "owner-a", "member", "offline",
+                                reason=blank)
+    assert code == 422
+    assert body["code"] == 422
+    assert service.docs["doc-14d"].status == "active"
+    assert audit.records == []
+
+
+def test_duplicate_confirm_same_cycle_422(svc):
+    service, _, audit = svc
+    code, _ = service.review("doc-14d", "owner-a", "member", "confirm")
+    assert code == 200
+    code2, body2 = service.review("doc-14d", "owner-a", "member", "confirm")
+    assert code2 == 422
+    assert body2["code"] == 422
+    # The date must not advance a second time.
+    assert service.docs["doc-14d"].next_review_at == date(2027, 6, 9)
+    assert len(audit.records) == 1
+
+
+def test_duplicate_confirm_by_admin_same_cycle_422(svc):
+    service, _, _ = svc
+    code, _ = service.review("doc-14d", "owner-a", "member", "confirm")
+    assert code == 200
+    code2, _ = service.review("doc-14d", "admin-1", "kb_admin", "confirm")
+    assert code2 == 422
+    assert service.docs["doc-14d"].next_review_at == date(2027, 6, 9)
+
+
+def test_confirm_allowed_in_next_cycle_window(svc):
+    service, _, _ = svc
+    code, _ = service.review("doc-14d", "owner-a", "member", "confirm")
+    assert code == 200
+    # Move the clock into the new cycle's review window (14 days before
+    # the new due date 2027-06-09): a fresh confirm is legitimate.
+    service.today = date(2027, 5, 26)
+    code2, body2 = service.review("doc-14d", "owner-a", "member", "confirm")
+    assert code2 == 200
+    # 2027-06-09 + 180 days = 2027-12-06.
+    assert body2["data"]["next_review_at"] == "2027-12-06"
+
+
+# ---- M3 (GPT 2026-11-28): overdue list access control ----
+
+def test_overdue_admin_may_list_all(svc):
+    service, _, _ = svc
+    code, rows = service.list_overdue_authorized("admin-1", "kb_admin")
+    assert code == 200
+    assert [r["id"] for r in rows] == ["doc-overdue-b", "doc-overdue-a"]
+
+
+def test_overdue_owner_lists_only_own(svc):
+    service, _, _ = svc
+    code, rows = service.list_overdue_authorized("owner-a", "member")
+    assert code == 200
+    assert [r["id"] for r in rows] == ["doc-overdue-a"]
+
+
+def test_overdue_owner_requesting_other_owner_403(svc):
+    service, _, _ = svc
+    code, body = service.list_overdue_authorized(
+        "owner-a", "member", owner_id="owner-b")
+    assert code == 403
+    assert body["code"] == 403
+
+
+def test_overdue_anonymous_403(svc):
+    service, _, _ = svc
+    code, body = service.list_overdue_authorized(None, None)
+    assert code == 403
+    assert body["code"] == 403
+
+
+def test_overdue_owner_category_filter_still_scoped_to_own(svc):
+    service, _, _ = svc
+    code, rows = service.list_overdue_authorized(
+        "owner-a", "member", category="policy")
+    assert code == 200
+    # owner-a has no overdue policy document; owner-b's must not leak.
+    assert rows == []

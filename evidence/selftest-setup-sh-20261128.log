@@ -1,0 +1,30 @@
+== 1/3 pytest ==
+......................................                                   [100%]
+38 passed in 0.05s
+== 2/3 mutation check ==
+A-phase: 38 passed in 0.06s
+M1-reminder-day-14-to-13: returncode=1 restored_sha_ok=True
+M2-confirm-no-advance: returncode=1 restored_sha_ok=True
+M3-offline-reason-not-required: returncode=1 restored_sha_ok=True
+M4-audit-record-dropped: returncode=1 restored_sha_ok=True
+M5-offline-blank-reason-allowed: returncode=1 restored_sha_ok=True
+M6-duplicate-confirm-guard-off: returncode=1 restored_sha_ok=True
+M7-overdue-other-owner-allowed: returncode=1 restored_sha_ok=True
+C-phase: 38 passed in 0.07s
+MUTATION CHECK: PASS (mutants caught 7/7)
+== 3/3 MANIFEST check ==
+./.gitignore: OK
+./README.md: OK
+./evidence/mutation-check-20261127.log: OK
+./evidence/mutation-check-20261128.log: OK
+./evidence/pytest-20261127.log: OK
+./evidence/pytest-20261128.log: OK
+./requirements.txt: OK
+./scripts/mutation_check.py: OK
+./setup.sh: OK
+./src/__init__.py: OK
+./src/fixtures.py: OK
+./src/reminder_store.py: OK
+./src/review.py: OK
+./tests/test_review.py: OK
+SELFTEST: PASS
